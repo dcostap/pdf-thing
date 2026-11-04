@@ -10,6 +10,7 @@ import org.apache.pdfbox.cos.COSArray
 import org.apache.pdfbox.cos.COSBase
 import org.apache.pdfbox.cos.COSDictionary
 import org.apache.pdfbox.cos.COSName
+import org.apache.pdfbox.cos.COSNull
 import org.apache.pdfbox.cos.COSObject
 import org.apache.pdfbox.io.IOUtils
 import org.apache.pdfbox.pdfwriter.compress.CompressParameters
@@ -19,6 +20,8 @@ import org.apache.pdfbox.pdmodel.PDPageContentStream
 import org.apache.pdfbox.pdmodel.common.PDRectangle
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDDestination
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDNamedDestination
 import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm
 import org.apache.pdfbox.rendering.ImageType
 import org.apache.pdfbox.rendering.PDFRenderer
@@ -44,6 +47,9 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import javax.imageio.ImageIO
@@ -197,47 +203,82 @@ private class ActiveDrag(val payload: DragPayload, var screenPoint: Point) {
 
 private class ExportJob(val documentId: Long, val pages: List<OrganizerPage>, val title: String, val target: File)
 
-/**
- * importPage() keeps the annotations of the source page, and they still point to source pages.
- * save() follows those references, so the output would contain the full source file, with the removed pages hidden inside.
- * This points the annotations to the output pages, and removes the links to pages that are not in the output.
- */
-private fun detachFromSourcePages(output: PDDocument, outputPageOf: Map<COSDictionary, PDPage>) {
-	val outputAnnotations = output.pages.flatMap { page -> page.annotations.map { it.cosObject } }.toSet()
-	val outputPageDictionaries = output.pages.map { it.cosObject }.toSet()
+private fun COSBase.dereferenced(): COSBase? = if (this is COSObject) `object` else this
 
-	// False when the destination is a page that is not in the output.
-	fun remapDestination(holder: COSDictionary, key: COSName): Boolean {
-		val destination = holder.getDictionaryObject(key) as? COSArray ?: return true
-		val page = destination.getObject(0) as? COSDictionary ?: return true
-		if (page in outputPageDictionaries) return true
-		destination.set(0, outputPageOf[page] ?: return false)
-		return true
+/**
+ * The export does not copy the name tables of the source, so links that use a name stop working.
+ * This writes the page of each name into the link. LaTeX and Word make links like these.
+ */
+private fun resolveNamedDestinations(page: PDPage, source: PDDocument) {
+	fun resolve(holder: COSDictionary, key: COSName) {
+		val named = runCatching { PDDestination.create(holder.getDictionaryObject(key)) }.getOrNull() as? PDNamedDestination ?: return
+		val resolved = runCatching { source.documentCatalog.findNamedDestinationPage(named) }.getOrNull() ?: return
+		holder.setItem(key, COSArray().apply { resolved.cosObject.forEach(::add) })
 	}
 
-	val visited = HashSet<COSDictionary>()
-	for (page in output.pages) {
-		page.cosObject.removeItem(COSName.B)
-		for (annotation in page.annotations.map { it.cosObject }) {
-			if (!visited.add(annotation)) continue
-			if (annotation.containsKey(COSName.P)) annotation.setItem(COSName.P, page)
-			if (!remapDestination(annotation, COSName.DEST)) annotation.removeItem(COSName.DEST)
-			val action = annotation.getCOSDictionary(COSName.A)
-			if (action?.getNameAsString(COSName.S) == "GoTo" && !remapDestination(action, COSName.D)) annotation.removeItem(COSName.A)
-			val linkedAnnotationKeys = if (annotation.getCOSName(COSName.SUBTYPE) == COSName.POPUP) listOf(COSName.PARENT) else listOf(COSName.POPUP, COSName.IRT)
-			for (key in linkedAnnotationKeys) {
-				if ((annotation.getDictionaryObject(key) as? COSDictionary)?.let { it !in outputAnnotations } == true)
-					annotation.removeItem(key)
-			}
-		}
+	for (annotation in page.annotations.map { it.cosObject }) {
+		resolve(annotation, COSName.DEST)
+		annotation.getCOSDictionary(COSName.A)?.takeIf { it.getNameAsString(COSName.S) == "GoTo" }?.let { resolve(it, COSName.D) }
 	}
 }
 
-private fun COSBase.dereferenced(): COSBase? = if (this is COSObject) `object` else this
+/** The field keys of a widget that is also its field. The others belong to the widget. */
+private val fieldKeys = listOf("FT", "T", "TU", "TM", "Ff", "V", "DV", "DA", "Q", "DS", "RV", "Opt", "TI", "I", "MaxLen", "Lock", "SV", "Parent").map(COSName::getPDFName)
+
+/** The additional actions of a field: keystroke, format, validate and calculate. The others belong to the widget. */
+private val fieldActionKeys = listOf("K", "F", "V", "C").map(COSName::getPDFName)
+
+/**
+ * importPage() copies the page dictionary, but the annotations stay shared. When a page appears again, it gets its own annotations,
+ * because an annotation belongs to one page. A copied form widget joins the field of the original, so both pages show the same value.
+ */
+private fun copyAnnotationsOfRepeatedPage(page: PDPage, source: PDDocument) {
+	val annotations = page.cosObject.getCOSArray(COSName.ANNOTS) ?: return
+	val copyOf = IdentityHashMap<COSDictionary, COSDictionary>()
+	annotations.mapNotNull { it.dereferenced() as? COSDictionary }.forEach { copyOf[it] = COSDictionary(it) }
+	for ((original, copy) in copyOf) {
+		if (copy.containsKey(COSName.P)) copy.setItem(COSName.P, page)
+		// Popups and replies point to the copies on this page.
+		for (key in listOf(COSName.POPUP, COSName.IRT, COSName.PARENT))
+			(copy.getDictionaryObject(key) as? COSDictionary)?.let(copyOf::get)?.let { copy.setItem(key, it) }
+		if (copy.getCOSName(COSName.SUBTYPE) == COSName.WIDGET)
+			addWidgetToField(original, copy, source)
+	}
+	page.cosObject.setItem(COSName.ANNOTS, COSArray().apply { annotations.forEach { add((it.dereferenced() as? COSDictionary)?.let(copyOf::get) ?: it) } })
+}
+
+private fun addWidgetToField(original: COSDictionary, copy: COSDictionary, source: PDDocument) {
+	if (!original.containsKey(COSName.T)) {
+		// The original is a kid of its field.
+		(original.getDictionaryObject(COSName.PARENT) as? COSDictionary)?.getCOSArray(COSName.KIDS)?.add(copy)
+		return
+	}
+	// The original is also its field. It becomes a field with two widgets.
+	val field = COSDictionary()
+	for (key in fieldKeys) {
+		original.getItem(key)?.let { field.setItem(key, it) }
+		original.removeItem(key)
+		copy.removeItem(key)
+	}
+	original.getCOSDictionary(COSName.AA)?.let { actions ->
+		val fieldActions = COSDictionary().apply { fieldActionKeys.forEach { key -> actions.getItem(key)?.let { setItem(key, it) } } }
+		val widgetActions = COSDictionary(actions).apply { fieldActionKeys.forEach(::removeItem) }
+		if (fieldActions.size() > 0) field.setItem(COSName.AA, fieldActions)
+		for (widget in listOf(original, copy))
+			if (widgetActions.size() > 0) widget.setItem(COSName.AA, widgetActions) else widget.removeItem(COSName.AA)
+	}
+	val siblings = (field.getDictionaryObject(COSName.PARENT) as? COSDictionary)?.getCOSArray(COSName.KIDS)
+		?: source.documentCatalog.getAcroForm(null)?.cosObject?.getCOSArray(COSName.FIELDS)
+	siblings?.let { array -> (0 until array.size()).firstOrNull { array.getObject(it) === original }?.let { array.set(it, field) } }
+	field.setItem(COSName.KIDS, COSArray().apply { add(original); add(copy) })
+	original.setItem(COSName.PARENT, field)
+	copy.setItem(COSName.PARENT, field)
+}
 
 /**
  * importPage() keeps the widgets of the form fields, but the fields are in the AcroForm of the source.
  * This copies the fields that have widgets on the output pages. Field names that repeat across sources get a number.
+ * Each field keeps the default appearance of its form, and fonts with a name that another form uses get a new name.
  */
 private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) {
 	val outputWidgets = output.pages.flatMap { page -> page.annotations.map { it.cosObject } }.toSet()
@@ -251,6 +292,13 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 		return keptKids.isNotEmpty()
 	}
 
+	fun renameFonts(field: COSDictionary, newNames: Map<String, String>) {
+		field.getString(COSName.DA)?.let { appearance ->
+			field.setString(COSName.DA, Regex("""/([^\s/\[\]()<>{}%]+)""").replace(appearance) { match -> newNames[match.groupValues[1]]?.let { "/$it" } ?: match.value })
+		}
+		field.getCOSArray(COSName.KIDS)?.forEach { kid -> (kid.dereferenced() as? COSDictionary)?.let { renameFonts(it, newNames) } }
+	}
+
 	var form: PDAcroForm? = null
 	val fields = COSArray()
 	val fieldNames = HashSet<String>()
@@ -260,6 +308,23 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 		val keptFields = sourceForm.cosObject.getCOSArray(COSName.FIELDS)?.filter(::keepOutputWidgets).orEmpty()
 		if (keptFields.isEmpty()) continue
 		val outputForm = form ?: PDAcroForm(output).also { form = it }
+		val newFontNames = HashMap<String, String>()
+		sourceForm.cosObject.getCOSDictionary(COSName.DR)?.let { sourceResources ->
+			for ((type, entries) in sourceResources.entrySet()) {
+				val sourceEntries = entries.dereferenced() as? COSDictionary ?: continue
+				val outputEntries = defaultResources.getCOSDictionary(type) ?: COSDictionary().also { defaultResources.setItem(type, it) }
+				for ((name, value) in sourceEntries.entrySet()) {
+					val existing = outputEntries.getDictionaryObject(name)
+					if (existing == null) {
+						outputEntries.setItem(name, value)
+					} else if (type == COSName.FONT && existing !== value.dereferenced()) {
+						val newName = generateSequence(2) { it + 1 }.map { COSName.getPDFName("${name.name}_$it") }.first { !outputEntries.containsKey(it) }
+						outputEntries.setItem(newName, value)
+						newFontNames[name.name] = newName.name
+					}
+				}
+			}
+		}
 		for (field in keptFields) {
 			val dictionary = field.dereferenced() as COSDictionary
 			dictionary.getString(COSName.T)?.let { name ->
@@ -268,23 +333,78 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 				while (!fieldNames.add(uniqueName)) uniqueName = "${name}_${counter++}"
 				if (uniqueName != name) dictionary.setString(COSName.T, uniqueName)
 			}
+			if (!dictionary.containsKey(COSName.DA) && sourceForm.defaultAppearance.isNotEmpty())
+				dictionary.setString(COSName.DA, sourceForm.defaultAppearance)
+			if (newFontNames.isNotEmpty()) renameFonts(dictionary, newFontNames)
 			fields.add(field)
 		}
 		if (sourceForm.needAppearances) outputForm.needAppearances = true
 		if (outputForm.defaultAppearance.isEmpty()) outputForm.defaultAppearance = sourceForm.defaultAppearance
-		sourceForm.cosObject.getCOSDictionary(COSName.DR)?.let { sourceResources ->
-			for ((type, entries) in sourceResources.entrySet()) {
-				val sourceEntries = entries.dereferenced() as? COSDictionary ?: continue
-				val outputEntries = defaultResources.getCOSDictionary(type) ?: COSDictionary().also { defaultResources.setItem(type, it) }
-				for ((name, value) in sourceEntries.entrySet())
-					if (!outputEntries.containsKey(name)) outputEntries.setItem(name, value)
-			}
-		}
 	}
 	form?.let {
 		it.cosObject.setItem(COSName.FIELDS, fields)
 		if (defaultResources.size() > 0) it.cosObject.setItem(COSName.DR, defaultResources)
 		output.documentCatalog.acroForm = it
+	}
+}
+
+/**
+ * importPage() keeps everything the source page refers to, and some of it refers to other source pages: /P of the annotations,
+ * links, actions in /AA or /Next... save() writes everything it can reach, so the output would contain the full source file,
+ * with the removed pages hidden inside. Run this last, just before save().
+ */
+private fun detachFromSourcePages(output: PDDocument, outputPageOf: Map<COSDictionary, PDPage>) {
+	val outputPages = output.pages.map { it.cosObject }.toSet()
+	val outputPageTree = output.pages.cosObject
+
+	// A page or page tree node of a source document.
+	fun sourcePageOf(value: COSBase?): COSDictionary? {
+		val dictionary = value?.dereferenced() as? COSDictionary ?: return null
+		val type = dictionary.getCOSName(COSName.TYPE)
+		return dictionary.takeIf { type == COSName.PAGE && it !in outputPages || type == COSName.PAGES && it !== outputPageTree }
+	}
+
+	fun pointsToRemovedPage(holder: COSDictionary, key: COSName): Boolean =
+		sourcePageOf((holder.getDictionaryObject(key) as? COSArray)?.firstOrNull())?.let { it !in outputPageOf } == true
+
+	// Links to pages that are not in the output go away, instead of pointing to nothing.
+	val outputAnnotations = output.pages.flatMap { page -> page.annotations.map { it.cosObject } }.toSet()
+	for (page in output.pages) {
+		page.cosObject.removeItem(COSName.B)
+		for (annotation in page.annotations.map { it.cosObject }) {
+			if (pointsToRemovedPage(annotation, COSName.DEST)) annotation.removeItem(COSName.DEST)
+			val action = annotation.getCOSDictionary(COSName.A)
+			if (action?.getNameAsString(COSName.S) == "GoTo" && pointsToRemovedPage(action, COSName.D)) annotation.removeItem(COSName.A)
+			val linkedAnnotationKeys = if (annotation.getCOSName(COSName.SUBTYPE) == COSName.POPUP) listOf(COSName.PARENT) else listOf(COSName.POPUP, COSName.IRT)
+			for (key in linkedAnnotationKeys) {
+				if ((annotation.getDictionaryObject(key) as? COSDictionary)?.let { it !in outputAnnotations } == true)
+					annotation.removeItem(key)
+			}
+		}
+	}
+
+	// Every other reference that save() can reach: an exported page points to its output page, and the other source pages go away.
+	val visited = Collections.newSetFromMap(IdentityHashMap<COSBase, Boolean>())
+	val pending = ArrayDeque<COSBase>().apply { add(output.documentCatalog.cosObject) }
+	while (pending.isNotEmpty()) {
+		val container = pending.removeLast().dereferenced()
+		if (container == null || !visited.add(container)) continue
+		fun visitOrDetach(value: COSBase?, replace: (PDPage) -> Unit, remove: () -> Unit) {
+			val sourcePage = sourcePageOf(value)
+			when {
+				sourcePage == null -> if (value is COSObject || value is COSDictionary || value is COSArray) pending.add(value)
+				sourcePage in outputPageOf -> replace(outputPageOf.getValue(sourcePage))
+				else -> remove()
+			}
+		}
+		when (container) {
+			is COSDictionary -> for (key in container.keySet().toList()) {
+				visitOrDetach(container.getItem(key), { container.setItem(key, it) }, { container.removeItem(key) })
+			}
+			is COSArray -> for (index in 0 until container.size()) {
+				visitOrDetach(container.get(index), { container.set(index, it) }, { container.set(index, COSNull.NULL) })
+			}
+		}
 	}
 }
 
@@ -717,6 +837,9 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	private var released = false
 	private var runningSaves = 0
 
+	// Saves run one after another, so an older save can't replace the file of a newer one.
+	private val saveExecutor = Executors.newSingleThreadExecutor { Thread(it, "pdf-organizer-save").apply { isDaemon = true } }
+
 	private val imageCache = PageImageCache()
 	private val renderService = PageRenderService(::onPageRendered)
 	private var thumbnailRequestScheduled = false
@@ -825,6 +948,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		released = true
 		frameTimer.stop()
 		renderService.shutdown()
+		saveExecutor.shutdown()
 		imageCache.clear()
 		val openSources = sources.toList()
 		Thread({
@@ -1816,7 +1940,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				}
 				jobs.filter { job -> results[jobs.indexOf(job)].isSuccess }.forEach { rowViews[it.documentId]?.flashSaved() }
 			}
-		}.execute()
+		}.also(saveExecutor::execute)
 	}
 
 	/**
@@ -1843,7 +1967,10 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 							val sourcePage = sourceDocument.getPage(page.pageIndex)
 							output.importPage(sourcePage).also {
 								it.resources = sourcePage.resources
-								outputPageOf.putIfAbsent(sourcePage.cosObject, it)
+								if (outputPageOf.putIfAbsent(sourcePage.cosObject, it) == null)
+									resolveNamedDestinations(it, sourceDocument)
+								else
+									copyAnnotationsOfRepeatedPage(it, sourceDocument)
 							}
 						}
 						OrganizerSourceKind.IMAGE -> {
@@ -1860,8 +1987,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 					}
 					exported.rotation = Math.floorMod(exported.rotation + page.rotation, 360)
 				}
-				detachFromSourcePages(output, outputPageOf)
 				copyFormFields(output, sourceDocuments.values)
+				detachFromSourcePages(output, outputPageOf)
 				output.save(temporary.toFile(), CompressParameters.DEFAULT_COMPRESSION)
 			}
 			try {
