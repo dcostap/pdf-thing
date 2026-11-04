@@ -12,6 +12,8 @@ import org.apache.pdfbox.cos.COSDictionary
 import org.apache.pdfbox.cos.COSName
 import org.apache.pdfbox.cos.COSNull
 import org.apache.pdfbox.cos.COSObject
+import org.apache.pdfbox.cos.COSStream
+import org.apache.pdfbox.cos.COSString
 import org.apache.pdfbox.io.IOUtils
 import org.apache.pdfbox.pdfwriter.compress.CompressParameters
 import org.apache.pdfbox.pdmodel.PDDocument
@@ -288,6 +290,7 @@ private fun addWidgetToField(original: COSDictionary, copy: COSDictionary, sourc
  */
 private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) {
 	val outputWidgets = output.pages.flatMap { page -> page.annotations.map { it.cosObject } }.toSet()
+	// The fields and widgets of the current source that stay in the output.
 	val keptFieldDictionaries = HashSet<COSDictionary>()
 
 	// Removes the widgets on other pages from the field tree. False when no widget stays.
@@ -320,10 +323,12 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 	val defaultResources = COSDictionary()
 	for (source in sources) {
 		val sourceForm = source.documentCatalog.getAcroForm(null) ?: continue
+		keptFieldDictionaries.clear()
 		val keptFields = sourceForm.cosObject.getCOSArray(COSName.FIELDS)?.filter(::keepOutputWidgets).orEmpty()
 		if (keptFields.isEmpty()) continue
 		val outputForm = form ?: PDAcroForm(output).also { form = it }
 		val newFontNames = HashMap<String, String>()
+		val newFieldNames = HashMap<String, String>()
 		sourceForm.cosObject.getCOSDictionary(COSName.DR)?.let { sourceResources ->
 			for ((type, entries) in sourceResources.entrySet()) {
 				val sourceEntries = entries.dereferenced() as? COSDictionary ?: continue
@@ -346,13 +351,17 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 				var uniqueName = name
 				var counter = 2
 				while (!fieldNames.add(uniqueName)) uniqueName = "${name}_${counter++}"
-				if (uniqueName != name) dictionary.setString(COSName.T, uniqueName)
+				if (uniqueName != name) {
+					dictionary.setString(COSName.T, uniqueName)
+					newFieldNames[name] = uniqueName
+				}
 			}
 			if (!dictionary.containsKey(COSName.DA) && sourceForm.defaultAppearance.isNotEmpty())
 				dictionary.setString(COSName.DA, sourceForm.defaultAppearance)
 			if (newFontNames.isNotEmpty()) renameFonts(dictionary, newFontNames)
 			fields.add(field)
 		}
+		if (newFieldNames.isNotEmpty()) renameFieldsInScripts(keptFieldDictionaries, newFieldNames)
 		sourceForm.cosObject.getCOSArray(COSName.CO)?.filter { it.dereferenced() in keptFieldDictionaries }?.forEach(calculationOrder::add)
 		if (sourceForm.needAppearances) outputForm.needAppearances = true
 		if (outputForm.defaultAppearance.isEmpty()) outputForm.defaultAppearance = sourceForm.defaultAppearance
@@ -363,6 +372,73 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 		if (calculationOrder.size() > 0) it.cosObject.setItem(COSName.CO, calculationOrder)
 		output.documentCatalog.acroForm = it
 	}
+}
+
+/**
+ * Field scripts find other fields by name, like getField("Qty"). When a field gets a new name, this changes the name in the scripts of its form,
+ * so Total_2 still calculates from Qty_2. Names that a script builds while it runs can't be found.
+ */
+private fun renameFieldsInScripts(fields: Collection<COSDictionary>, newNames: Map<String, String>) {
+	val alternatives = newNames.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+	// A string with a renamed name, or with a name below it: "Qty", 'Qty' or "Qty.unidades".
+	val quotedName = Regex("""(["'])($alternatives)(\.[^"'\\]*)?\1""")
+	val visited = Collections.newSetFromMap(IdentityHashMap<COSDictionary, Boolean>())
+
+	fun rewrite(action: COSBase?) {
+		when (val value = action?.dereferenced()) {
+			is COSArray -> value.forEach(::rewrite)
+			is COSDictionary -> {
+				if (!visited.add(value)) return
+				if (value.getCOSName(COSName.S) == COSName.JAVA_SCRIPT) {
+					val script = when (val js = value.getDictionaryObject(COSName.JS)) {
+						is COSString -> js.string
+						is COSStream -> js.toTextString()
+						else -> null
+					}
+					if (script != null) {
+						val renamed = quotedName.replace(script) { match ->
+							val (quote, name, rest) = match.destructured
+							quote + newNames.getValue(name) + rest + quote
+						}
+						if (renamed != script) value.setItem(COSName.JS, COSString(renamed))
+					}
+				}
+				rewrite(value.getItem(COSName.NEXT))
+			}
+			else -> Unit
+		}
+	}
+
+	for (field in fields) {
+		rewrite(field.getItem(COSName.A))
+		field.getCOSDictionary(COSName.AA)?.let { actions -> actions.keySet().forEach { rewrite(actions.getItem(it)) } }
+	}
+}
+
+/** Field scripts can call functions that the document defines when it opens, in the JavaScript of the catalog. This copies them from each source. */
+private fun copyDocumentJavaScript(output: PDDocument, sources: Collection<PDDocument>) {
+	val scripts = sortedMapOf<String, COSBase>()
+	fun collect(node: COSDictionary) {
+		node.getCOSArray(COSName.NAMES)?.let { names ->
+			for (index in 0 until names.size() - 1 step 2) {
+				val name = (names.getObject(index) as? COSString)?.string ?: continue
+				// The names only label the scripts, so a name that another source uses gets a number.
+				var uniqueName = name
+				var counter = 2
+				while (uniqueName in scripts) uniqueName = "${name}_${counter++}"
+				scripts[uniqueName] = names.get(index + 1)
+			}
+		}
+		node.getCOSArray(COSName.KIDS)?.forEach { kid -> (kid.dereferenced() as? COSDictionary)?.let(::collect) }
+	}
+
+	for (source in sources)
+		source.documentCatalog.cosObject.getCOSDictionary(COSName.NAMES)?.getCOSDictionary(COSName.JAVA_SCRIPT)?.let(::collect)
+	if (scripts.isEmpty()) return
+	val tree = COSDictionary().apply {
+		setItem(COSName.NAMES, COSArray().apply { scripts.forEach { (name, script) -> add(COSString(name)); add(script) } })
+	}
+	output.documentCatalog.cosObject.setItem(COSName.NAMES, COSDictionary().apply { setItem(COSName.JAVA_SCRIPT, tree) })
 }
 
 /**
@@ -2076,6 +2152,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 					exported.rotation = Math.floorMod(exported.rotation + page.rotation, 360)
 				}
 				copyFormFields(output, sourceDocuments.values)
+				copyDocumentJavaScript(output, sourceDocuments.values)
 				copyOptionalContent(output, sourceDocuments.values)
 				detachFromSourcePages(output, outputPageOf)
 				output.save(temporary.toFile(), CompressParameters.DEFAULT_COMPRESSION)
