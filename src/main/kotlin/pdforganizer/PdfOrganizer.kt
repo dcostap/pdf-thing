@@ -6,6 +6,11 @@ import com.formdev.flatlaf.util.SystemFileChooser
 import com.formdev.flatlaf.util.SystemFileChooser.FileNameExtensionFilter
 import net.miginfocom.swing.MigLayout
 import org.apache.pdfbox.Loader
+import org.apache.pdfbox.cos.COSArray
+import org.apache.pdfbox.cos.COSBase
+import org.apache.pdfbox.cos.COSDictionary
+import org.apache.pdfbox.cos.COSName
+import org.apache.pdfbox.cos.COSObject
 import org.apache.pdfbox.io.IOUtils
 import org.apache.pdfbox.pdfwriter.compress.CompressParameters
 import org.apache.pdfbox.pdmodel.PDDocument
@@ -14,6 +19,7 @@ import org.apache.pdfbox.pdmodel.PDPageContentStream
 import org.apache.pdfbox.pdmodel.common.PDRectangle
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject
+import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm
 import org.apache.pdfbox.rendering.ImageType
 import org.apache.pdfbox.rendering.PDFRenderer
 import org.apache.pdfbox.rendering.RenderDestination
@@ -190,6 +196,97 @@ private class ActiveDrag(val payload: DragPayload, var screenPoint: Point) {
 }
 
 private class ExportJob(val documentId: Long, val pages: List<OrganizerPage>, val title: String, val target: File)
+
+/**
+ * importPage() keeps the annotations of the source page, and they still point to source pages.
+ * save() follows those references, so the output would contain the full source file, with the removed pages hidden inside.
+ * This points the annotations to the output pages, and removes the links to pages that are not in the output.
+ */
+private fun detachFromSourcePages(output: PDDocument, outputPageOf: Map<COSDictionary, PDPage>) {
+	val outputAnnotations = output.pages.flatMap { page -> page.annotations.map { it.cosObject } }.toSet()
+	val outputPageDictionaries = output.pages.map { it.cosObject }.toSet()
+
+	// False when the destination is a page that is not in the output.
+	fun remapDestination(holder: COSDictionary, key: COSName): Boolean {
+		val destination = holder.getDictionaryObject(key) as? COSArray ?: return true
+		val page = destination.getObject(0) as? COSDictionary ?: return true
+		if (page in outputPageDictionaries) return true
+		destination.set(0, outputPageOf[page] ?: return false)
+		return true
+	}
+
+	val visited = HashSet<COSDictionary>()
+	for (page in output.pages) {
+		page.cosObject.removeItem(COSName.B)
+		for (annotation in page.annotations.map { it.cosObject }) {
+			if (!visited.add(annotation)) continue
+			if (annotation.containsKey(COSName.P)) annotation.setItem(COSName.P, page)
+			if (!remapDestination(annotation, COSName.DEST)) annotation.removeItem(COSName.DEST)
+			val action = annotation.getCOSDictionary(COSName.A)
+			if (action?.getNameAsString(COSName.S) == "GoTo" && !remapDestination(action, COSName.D)) annotation.removeItem(COSName.A)
+			val linkedAnnotationKeys = if (annotation.getCOSName(COSName.SUBTYPE) == COSName.POPUP) listOf(COSName.PARENT) else listOf(COSName.POPUP, COSName.IRT)
+			for (key in linkedAnnotationKeys) {
+				if ((annotation.getDictionaryObject(key) as? COSDictionary)?.let { it !in outputAnnotations } == true)
+					annotation.removeItem(key)
+			}
+		}
+	}
+}
+
+private fun COSBase.dereferenced(): COSBase? = if (this is COSObject) `object` else this
+
+/**
+ * importPage() keeps the widgets of the form fields, but the fields are in the AcroForm of the source.
+ * This copies the fields that have widgets on the output pages. Field names that repeat across sources get a number.
+ */
+private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) {
+	val outputWidgets = output.pages.flatMap { page -> page.annotations.map { it.cosObject } }.toSet()
+
+	// Removes the widgets on other pages from the field tree. False when no widget stays.
+	fun keepOutputWidgets(field: COSBase): Boolean {
+		val dictionary = field.dereferenced() as? COSDictionary ?: return false
+		val kids = dictionary.getCOSArray(COSName.KIDS) ?: return dictionary in outputWidgets
+		val keptKids = kids.filter(::keepOutputWidgets)
+		dictionary.setItem(COSName.KIDS, COSArray().apply { keptKids.forEach(::add) })
+		return keptKids.isNotEmpty()
+	}
+
+	var form: PDAcroForm? = null
+	val fields = COSArray()
+	val fieldNames = HashSet<String>()
+	val defaultResources = COSDictionary()
+	for (source in sources) {
+		val sourceForm = source.documentCatalog.getAcroForm(null) ?: continue
+		val keptFields = sourceForm.cosObject.getCOSArray(COSName.FIELDS)?.filter(::keepOutputWidgets).orEmpty()
+		if (keptFields.isEmpty()) continue
+		val outputForm = form ?: PDAcroForm(output).also { form = it }
+		for (field in keptFields) {
+			val dictionary = field.dereferenced() as COSDictionary
+			dictionary.getString(COSName.T)?.let { name ->
+				var uniqueName = name
+				var counter = 2
+				while (!fieldNames.add(uniqueName)) uniqueName = "${name}_${counter++}"
+				if (uniqueName != name) dictionary.setString(COSName.T, uniqueName)
+			}
+			fields.add(field)
+		}
+		if (sourceForm.needAppearances) outputForm.needAppearances = true
+		if (outputForm.defaultAppearance.isEmpty()) outputForm.defaultAppearance = sourceForm.defaultAppearance
+		sourceForm.cosObject.getCOSDictionary(COSName.DR)?.let { sourceResources ->
+			for ((type, entries) in sourceResources.entrySet()) {
+				val sourceEntries = entries.dereferenced() as? COSDictionary ?: continue
+				val outputEntries = defaultResources.getCOSDictionary(type) ?: COSDictionary().also { defaultResources.setItem(type, it) }
+				for ((name, value) in sourceEntries.entrySet())
+					if (!outputEntries.containsKey(name)) outputEntries.setItem(name, value)
+			}
+		}
+	}
+	form?.let {
+		it.cosObject.setItem(COSName.FIELDS, fields)
+		if (defaultResources.size() > 0) it.cosObject.setItem(COSName.DR, defaultResources)
+		output.documentCatalog.acroForm = it
+	}
+}
 
 // ---------------------------------------------------------------- Rendering
 
@@ -611,10 +708,14 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	private val redoStack = ArrayDeque<List<OrganizerDocument>>()
 	private val selection = LinkedHashSet<Long>()
 	private var selectionAnchor: Long? = null
+
+	/** The end of a Shift selection that moves. The other end is the anchor. */
+	private var selectionFocus: Long? = null
 	private var zoom = DEFAULT_ZOOM
 	private var lastSaveDirectory: File? = null
 	private var pendingLoads = 0
 	private var released = false
+	private var runningSaves = 0
 
 	private val imageCache = PageImageCache()
 	private val renderService = PageRenderService(::onPageRendered)
@@ -699,6 +800,11 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	}
 
 	fun confirmClose(): Boolean {
+		// Closing closes the source files, and the save that runs would fail.
+		if (runningSaves > 0) {
+			JOptionPane.showMessageDialog(this, "Espera a que terminen de guardarse los documentos.", "Organizar PDFs", JOptionPane.INFORMATION_MESSAGE)
+			return false
+		}
 		val unsaved = documents.count(::isUnsaved)
 		if (unsaved == 0) return true
 		val choice = JOptionPane.showOptionDialog(
@@ -1129,6 +1235,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		val livePages = newDocuments.flatMapTo(HashSet()) { document -> document.pages.map { it.id } }
 		selection.retainAll(livePages)
 		if (selectionAnchor !in livePages) selectionAnchor = selection.firstOrNull()
+		if (selectionFocus !in livePages) selectionFocus = selectionAnchor
 		syncViews()
 		rowViews.values.forEach { it.strip.clearSpawnHints() }
 	}
@@ -1362,6 +1469,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		selection.clear()
 		selection.addAll(pageIds)
 		selectionAnchor = pageIds.firstOrNull()
+		selectionFocus = selectionAnchor
 		selectionChanged()
 	}
 
@@ -1370,6 +1478,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	private fun toggleSelection(pageId: Long) {
 		if (!selection.remove(pageId)) selection.add(pageId)
 		selectionAnchor = pageId
+		selectionFocus = pageId
 		selectionChanged()
 	}
 
@@ -1383,6 +1492,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		val range = document.pages.subList(min(anchorIndex, index), max(anchorIndex, index) + 1).map { it.id }
 		if (!additive) selection.clear()
 		selection.addAll(range)
+		selectionFocus = document.pages[index].id
 		selectionChanged()
 	}
 
@@ -1393,7 +1503,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	private fun moveSelectionFocus(delta: Int, extend: Boolean) {
 		val anchor = selectionAnchor ?: return
 		val document = documentOf(anchor) ?: return
-		val focus = if (extend) orderedSelectedPages().lastOrNull { it.id in document.pages.map(OrganizerPage::id) }?.id ?: anchor else anchor
+		val focus = selectionFocus?.takeIf { documentOf(it)?.id == document.id } ?: anchor
 		val index = document.pages.indexOfFirst { it.id == focus }
 		val next = document.pages.getOrNull(index + delta) ?: return
 		if (extend) {
@@ -1401,6 +1511,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			val nextIndex = index + delta
 			selection.clear()
 			selection.addAll(document.pages.subList(min(anchorIndex, nextIndex), max(anchorIndex, nextIndex) + 1).map { it.id })
+			selectionFocus = next.id
 			selectionChanged()
 		} else {
 			selectOnly(next.id)
@@ -1591,11 +1702,16 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			fileFilter = FileNameExtensionFilter("Archivos PDF", "pdf")
 			if (directory != null) currentDirectory = directory
 			selectedFile = File(directory, "${sanitizedName(documentId)}.pdf")
+			// The Windows dialog adds the extension before it asks about replacing a file.
+			putPlatformProperty(SystemFileChooser.WINDOWS_DEFAULT_EXTENSION, "pdf")
 		}
 		if (chooser.showSaveDialog(this) != SystemFileChooser.APPROVE_OPTION) return
 		var target = chooser.selectedFile ?: return
-		if (!target.name.endsWith(".pdf", ignoreCase = true))
+		if (!target.name.endsWith(".pdf", ignoreCase = true)) {
+			// The dialog asked about the name without ".pdf".
 			target = File(target.parentFile, "${target.name}.pdf")
+			if (target.exists() && !confirmReplace("Ya existe ${target.name} en la carpeta.", "Guardar PDF")) return
+		}
 		lastSaveDirectory = target.parentFile
 		exportInBackground(listOf(ExportJob(documentId, document.pages, documentName(documentId), target)))
 	}
@@ -1621,20 +1737,22 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		}
 		val existing = jobs.count { it.target.exists() }
 		if (existing > 0) {
-			val choice = JOptionPane.showOptionDialog(
-				this,
-				if (existing == 1) "Ya existe 1 de estos archivos en la carpeta." else "Ya existen $existing de estos archivos en la carpeta.",
-				"Guardar todos",
-				JOptionPane.DEFAULT_OPTION,
-				JOptionPane.WARNING_MESSAGE,
-				null,
-				arrayOf("Reemplazar", "Cancelar"),
-				"Cancelar",
-			)
-			if (choice != 0) return
+			val message = if (existing == 1) "Ya existe 1 de estos archivos en la carpeta." else "Ya existen $existing de estos archivos en la carpeta."
+			if (!confirmReplace(message, "Guardar todos")) return
 		}
 		exportInBackground(jobs)
 	}
+
+	private fun confirmReplace(message: String, title: String): Boolean = JOptionPane.showOptionDialog(
+		this,
+		message,
+		title,
+		JOptionPane.DEFAULT_OPTION,
+		JOptionPane.WARNING_MESSAGE,
+		null,
+		arrayOf("Reemplazar", "Cancelar"),
+		"Cancelar",
+	) == 0
 
 	private fun openInViewer(documentId: Long) {
 		val document = documents.firstOrNull { it.id == documentId } ?: return
@@ -1658,6 +1776,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 
 	private fun exportInBackground(jobs: List<ExportJob>) {
 		status.showBusy(if (jobs.size == 1) "Guardando ${jobs.single().target.name}…" else "Guardando ${jobs.size} documentos…")
+		runningSaves++
 		object : SwingWorker<List<Result<File>>, Unit>() {
 			override fun doInBackground(): List<Result<File>> = jobs.map { job ->
 				runCatching {
@@ -1667,6 +1786,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			}
 
 			override fun done() {
+				runningSaves--
 				if (released) return
 				val results = runCatching { get() }.getOrElse { throwable -> jobs.map { Result.failure(throwable) } }
 				results.zip(jobs).forEach { (result, job) ->
@@ -1699,43 +1819,50 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		}.execute()
 	}
 
-	/** Runs off the EDT. Locks every source while it reads it, so thumbnails can't render at the same time. */
+	/**
+	 * Runs off the EDT. Each export loads its own copy of every source PDF, because it changes the fields and annotations of the pages.
+	 * The copies of the thumbnails stay as they are.
+	 */
 	private fun exportPages(pages: List<OrganizerPage>, title: String, target: File) {
 		require(pages.isNotEmpty()) { "El documento no tiene páginas." }
-		val involvedSources = pages.map { it.source }.distinct().filter { it.kind != OrganizerSourceKind.BLANK }.sortedBy { it.id }
 		val directory = target.absoluteFile.parentFile.toPath()
 		Files.createDirectories(directory)
 		val temporary = Files.createTempFile(directory, ".organizar_pdfs_", ".pdf")
+		val sourceDocuments = LinkedHashMap<OrganizerSource, PDDocument>()
 		try {
-			involvedSources.forEach { it.lock.lock() }
-			try {
-				PDDocument(IOUtils.createTempFileOnlyStreamCache()).use { output ->
-					output.documentInformation.title = title
-					val images = HashMap<OrganizerSource, PDImageXObject>()
-					for (page in pages) {
-						val exported = when (page.source.kind) {
-							OrganizerSourceKind.PDF -> {
-								val sourcePage = checkNotNull(page.source.document).getPage(page.pageIndex)
-								output.importPage(sourcePage).also { it.resources = sourcePage.resources }
+			PDDocument(IOUtils.createTempFileOnlyStreamCache()).use { output ->
+				output.documentInformation.title = title
+				val images = HashMap<OrganizerSource, PDImageXObject>()
+				val outputPageOf = HashMap<COSDictionary, PDPage>()
+				for (page in pages) {
+					val exported = when (page.source.kind) {
+						OrganizerSourceKind.PDF -> {
+							val sourceDocument = sourceDocuments.getOrPut(page.source) {
+								Loader.loadPDF(checkNotNull(page.source.workingCopy), IOUtils.createTempFileOnlyStreamCache())
 							}
-							OrganizerSourceKind.IMAGE -> {
-								val size = page.size
-								PDPage(PDRectangle(size.width, size.height)).also { pdfPage ->
-									output.addPage(pdfPage)
-									val image = images.getOrPut(page.source) {
-										PDImageXObject.createFromFileByExtension(checkNotNull(page.source.workingCopy), output)
-									}
-									PDPageContentStream(output, pdfPage).use { content -> content.drawImage(image, 0f, 0f, size.width, size.height) }
-								}
+							val sourcePage = sourceDocument.getPage(page.pageIndex)
+							output.importPage(sourcePage).also {
+								it.resources = sourcePage.resources
+								outputPageOf.putIfAbsent(sourcePage.cosObject, it)
 							}
-							OrganizerSourceKind.BLANK -> PDPage(PDRectangle.A4).also(output::addPage)
 						}
-						exported.rotation = Math.floorMod(exported.rotation + page.rotation, 360)
+						OrganizerSourceKind.IMAGE -> {
+							val size = page.size
+							PDPage(PDRectangle(size.width, size.height)).also { pdfPage ->
+								output.addPage(pdfPage)
+								val image = images.getOrPut(page.source) {
+									PDImageXObject.createFromFileByExtension(checkNotNull(page.source.workingCopy), output)
+								}
+								PDPageContentStream(output, pdfPage).use { content -> content.drawImage(image, 0f, 0f, size.width, size.height) }
+							}
+						}
+						OrganizerSourceKind.BLANK -> PDPage(PDRectangle.A4).also(output::addPage)
 					}
-					output.save(temporary.toFile(), CompressParameters.DEFAULT_COMPRESSION)
+					exported.rotation = Math.floorMod(exported.rotation + page.rotation, 360)
 				}
-			} finally {
-				involvedSources.forEach { it.lock.unlock() }
+				detachFromSourcePages(output, outputPageOf)
+				copyFormFields(output, sourceDocuments.values)
+				output.save(temporary.toFile(), CompressParameters.DEFAULT_COMPRESSION)
 			}
 			try {
 				Files.move(temporary, target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -1743,6 +1870,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				Files.move(temporary, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
 			}
 		} finally {
+			sourceDocuments.values.forEach { runCatching { it.close() } }
 			Files.deleteIfExists(temporary)
 		}
 	}
