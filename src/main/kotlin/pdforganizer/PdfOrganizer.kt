@@ -43,10 +43,14 @@ import java.awt.geom.Rectangle2D
 import java.awt.geom.RoundRectangle2D
 import java.awt.image.BufferedImage
 import java.io.File
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.time.Instant
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.Executors
@@ -269,7 +273,9 @@ private fun addWidgetToField(original: COSDictionary, copy: COSDictionary, sourc
 	}
 	val siblings = (field.getDictionaryObject(COSName.PARENT) as? COSDictionary)?.getCOSArray(COSName.KIDS)
 		?: source.documentCatalog.getAcroForm(null)?.cosObject?.getCOSArray(COSName.FIELDS)
-	siblings?.let { array -> (0 until array.size()).firstOrNull { array.getObject(it) === original }?.let { array.set(it, field) } }
+	val calculationOrder = source.documentCatalog.getAcroForm(null)?.cosObject?.getCOSArray(COSName.CO)
+	for (array in listOfNotNull(siblings, calculationOrder))
+		(0 until array.size()).firstOrNull { array.getObject(it) === original }?.let { array.set(it, field) }
 	field.setItem(COSName.KIDS, COSArray().apply { add(original); add(copy) })
 	original.setItem(COSName.PARENT, field)
 	copy.setItem(COSName.PARENT, field)
@@ -282,14 +288,21 @@ private fun addWidgetToField(original: COSDictionary, copy: COSDictionary, sourc
  */
 private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) {
 	val outputWidgets = output.pages.flatMap { page -> page.annotations.map { it.cosObject } }.toSet()
+	val keptFieldDictionaries = HashSet<COSDictionary>()
 
 	// Removes the widgets on other pages from the field tree. False when no widget stays.
 	fun keepOutputWidgets(field: COSBase): Boolean {
 		val dictionary = field.dereferenced() as? COSDictionary ?: return false
-		val kids = dictionary.getCOSArray(COSName.KIDS) ?: return dictionary in outputWidgets
-		val keptKids = kids.filter(::keepOutputWidgets)
-		dictionary.setItem(COSName.KIDS, COSArray().apply { keptKids.forEach(::add) })
-		return keptKids.isNotEmpty()
+		val kids = dictionary.getCOSArray(COSName.KIDS)
+		val kept = if (kids == null) {
+			dictionary in outputWidgets
+		} else {
+			val keptKids = kids.filter(::keepOutputWidgets)
+			dictionary.setItem(COSName.KIDS, COSArray().apply { keptKids.forEach(::add) })
+			keptKids.isNotEmpty()
+		}
+		if (kept) keptFieldDictionaries += dictionary
+		return kept
 	}
 
 	fun renameFonts(field: COSDictionary, newNames: Map<String, String>) {
@@ -301,6 +314,8 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 
 	var form: PDAcroForm? = null
 	val fields = COSArray()
+	// The fields that calculate, in order. Viewers don't calculate the fields that are not in this list.
+	val calculationOrder = COSArray()
 	val fieldNames = HashSet<String>()
 	val defaultResources = COSDictionary()
 	for (source in sources) {
@@ -338,12 +353,14 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 			if (newFontNames.isNotEmpty()) renameFonts(dictionary, newFontNames)
 			fields.add(field)
 		}
+		sourceForm.cosObject.getCOSArray(COSName.CO)?.filter { it.dereferenced() in keptFieldDictionaries }?.forEach(calculationOrder::add)
 		if (sourceForm.needAppearances) outputForm.needAppearances = true
 		if (outputForm.defaultAppearance.isEmpty()) outputForm.defaultAppearance = sourceForm.defaultAppearance
 	}
 	form?.let {
 		it.cosObject.setItem(COSName.FIELDS, fields)
 		if (defaultResources.size() > 0) it.cosObject.setItem(COSName.DR, defaultResources)
+		if (calculationOrder.size() > 0) it.cosObject.setItem(COSName.CO, calculationOrder)
 		output.documentCatalog.acroForm = it
 	}
 }
@@ -441,6 +458,35 @@ private fun detachFromSourcePages(output: PDDocument, outputPageOf: Map<COSDicti
 			is COSArray -> for (index in 0 until container.size()) {
 				visitOrDetach(container.get(index), { container.set(index, it) }, { container.set(index, COSNull.NULL) })
 			}
+		}
+	}
+}
+
+private const val WORK_DIRECTORY_PREFIX = "organizar_pdfs_"
+private const val WORK_DIRECTORY_LOCK = ".lock"
+
+/**
+ * Each workspace keeps the copies of its files in a work folder, and locks a file in it while it is open.
+ * A folder can stay behind: a PDF viewer still has a preview open, a file was still opening when the window closed, the app crashed...
+ * This deletes the old folders that no workspace locks.
+ */
+private fun deleteLeftoverWorkDirectories(temporaryDirectory: Path) {
+	val directories = runCatching { Files.newDirectoryStream(temporaryDirectory, "$WORK_DIRECTORY_PREFIX*").use { it.toList() } }.getOrDefault(emptyList())
+	for (directory in directories) {
+		val free = runCatching {
+			// A workspace that starts right now may not have its lock yet. Folders without a lock file are from older versions, or the cleanup deleted it.
+			val created = Files.readAttributes(directory, BasicFileAttributes::class.java).creationTime().toInstant()
+			created < Instant.now().minusSeconds(60) &&
+				FileChannel.open(directory.resolve(WORK_DIRECTORY_LOCK), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel -> channel.tryLock()?.also { it.release() } != null }
+		}.getOrDefault(false)
+		if (free) deleteDirectory(directory)
+	}
+}
+
+private fun deleteDirectory(directory: Path) {
+	runCatching {
+		Files.walk(directory).use { paths ->
+			paths.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } }
 		}
 	}
 }
@@ -844,7 +890,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	private val status = OrganizerStatusBar()
 	val statusBar: JComponent get() = status
 
-	private val workDirectory: Path = Files.createTempDirectory("organizar_pdfs_")
+	private val workDirectory: Path = Files.createTempDirectory(WORK_DIRECTORY_PREFIX)
+	private val workDirectoryLock = FileChannel.open(workDirectory.resolve(WORK_DIRECTORY_LOCK), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).also { it.lock() }
 	private val sources = mutableListOf<OrganizerSource>()
 	private val blankSource = OrganizerSource(
 		id = 0,
@@ -926,6 +973,10 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	}
 
 	init {
+		Thread({ deleteLeftoverWorkDirectories(workDirectory.parent) }, "pdf-organizer-cleanup").apply { isDaemon = true }.start()
+	}
+
+	init {
 		isOpaque = true
 		background = OrganizerColors.workspace
 		add(buildToolbar(), "growx")
@@ -993,16 +1044,9 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			for (source in openSources) {
 				source.lock.withLock { runCatching { source.document?.close() } }
 			}
-			deleteWorkDirectory()
+			runCatching { workDirectoryLock.close() }
+			deleteDirectory(workDirectory)
 		}, "pdf-organizer-cleanup").start()
-	}
-
-	private fun deleteWorkDirectory() {
-		runCatching {
-			Files.walk(workDirectory).use { paths ->
-				paths.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } }
-			}
-		}
 	}
 
 	fun importFiles(files: List<File>) = importFiles(files, null)
@@ -1293,8 +1337,6 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				val loaded = results.mapNotNull { it.second.getOrNull() }
 				if (released) {
 					loaded.forEach { source -> runCatching { source.document?.close() } }
-					// The cleanup could not delete the working copies that were open, or that did not exist yet.
-					deleteWorkDirectory()
 					return
 				}
 				sources += loaded
@@ -2498,9 +2540,11 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		private fun installDocumentDragSource(component: JComponent) {
 			val listener = object : MouseAdapter() {
 				private var pressPoint: Point? = null
+				private var dragStarted = false
 
 				override fun mousePressed(e: MouseEvent) {
 					pressPoint = if (SwingUtilities.isLeftMouseButton(e)) e.locationOnScreen else null
+					dragStarted = false
 				}
 
 				override fun mouseDragged(e: MouseEvent) {
@@ -2509,8 +2553,12 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 						updateDrag(e.locationOnScreen)
 						return
 					}
-					if (start.distance(e.locationOnScreen) >= DRAG_THRESHOLD)
+					// Escape cancelled the drag. Nothing happens until the mouse button is released.
+					if (dragStarted) return
+					if (start.distance(e.locationOnScreen) >= DRAG_THRESHOLD) {
 						beginDocumentDrag(this@DocumentRowView, start)
+						dragStarted = true
+					}
 				}
 
 				override fun mouseReleased(e: MouseEvent) {
@@ -3007,6 +3055,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				updateDrag(e.locationOnScreen)
 				return
 			}
+			// Escape cancelled the drag. Nothing happens until the mouse button is released.
+			if (state.dragged && state.hit.part == StripPart.PAGE) return
 			if (!state.dragged && state.point.distance(e.point) < DRAG_THRESHOLD) return
 			state.dragged = true
 			when (state.hit.part) {
@@ -3590,7 +3640,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 					selected = false,
 				)
 				graphics2D.composite = pageComposite
-				if (imageCache[largeKey] == null && page.source.kind != OrganizerSourceKind.BLANK) {
+				if (imageCache[largeKey] == null && largeKey !in imageCache.failed && page.source.kind != OrganizerSourceKind.BLANK) {
 					paintSpinner(graphics2D, width - 40f, height - 40f, 9f, (System.nanoTime() / 2_500_000L % 360).toFloat(), Color.WHITE)
 					requestFrames(100)
 				}
