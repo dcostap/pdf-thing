@@ -349,6 +349,43 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 }
 
 /**
+ * The pages keep their layers, but the list of layers and the layers that are off are in the catalog of the source.
+ * Without them, viewers show every layer, also the ones that are off in the source. This merges the default view of each source.
+ */
+private fun copyOptionalContent(output: PDDocument, sources: Collection<PDDocument>) {
+	val radioGroupsKey = COSName.getPDFName("RBGroups")
+	val lockedKey = COSName.getPDFName("Locked")
+	val layers = COSArray()
+	val view = COSDictionary()
+	fun addAll(key: COSName, values: Iterable<COSBase>) {
+		val array = view.getCOSArray(key) ?: COSArray().also { view.setItem(key, it) }
+		values.forEach(array::add)
+	}
+
+	for (source in sources) {
+		val properties = source.documentCatalog.cosObject.getCOSDictionary(COSName.OCPROPERTIES) ?: continue
+		val sourceLayers = properties.getCOSArray(COSName.OCGS) ?: continue
+		val sourceView = properties.getCOSDictionary(COSName.D) ?: COSDictionary()
+		sourceLayers.forEach(layers::add)
+		// The output view starts with every layer on, so a source that starts with every layer off lists the layers that it doesn't turn on.
+		val on = sourceView.getCOSArray(COSName.ON)?.map { it.dereferenced() }.orEmpty()
+		addAll(
+			COSName.OFF,
+			if (sourceView.getCOSName(COSName.BASE_STATE) == COSName.OFF) sourceLayers.filter { it.dereferenced() !in on } else sourceView.getCOSArray(COSName.OFF) ?: emptyList(),
+		)
+		addAll(COSName.ORDER, sourceView.getCOSArray(COSName.ORDER) ?: sourceLayers)
+		for (key in listOf(radioGroupsKey, lockedKey, COSName.AS))
+			sourceView.getCOSArray(key)?.let { addAll(key, it) }
+		if (!view.containsKey(COSName.NAME)) sourceView.getItem(COSName.NAME)?.let { view.setItem(COSName.NAME, it) }
+	}
+	if (layers.size() == 0) return
+	output.documentCatalog.cosObject.setItem(COSName.OCPROPERTIES, COSDictionary().apply {
+		setItem(COSName.OCGS, layers)
+		setItem(COSName.D, view)
+	})
+}
+
+/**
  * importPage() keeps everything the source page refers to, and some of it refers to other source pages: /P of the annotations,
  * links, actions in /AA or /Next... save() writes everything it can reach, so the output would contain the full source file,
  * with the removed pages hidden inside. Run this last, just before save().
@@ -823,7 +860,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 
 	private var documents = emptyList<OrganizerDocument>()
 	private val documentNames = HashMap<Long, String>()
-	private val savedDocumentPages = HashMap<Long, List<OrganizerPage>>()
+	// The pages and the name of each document when it was last saved or opened.
+	private val savedDocuments = HashMap<Long, Pair<List<OrganizerPage>, String>>()
 	private val undoStack = ArrayDeque<List<OrganizerDocument>>()
 	private val redoStack = ArrayDeque<List<OrganizerDocument>>()
 	private val selection = LinkedHashSet<Long>()
@@ -955,12 +993,16 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			for (source in openSources) {
 				source.lock.withLock { runCatching { source.document?.close() } }
 			}
-			runCatching {
-				Files.walk(workDirectory).use { paths ->
-					paths.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } }
-				}
-			}
+			deleteWorkDirectory()
 		}, "pdf-organizer-cleanup").start()
+	}
+
+	private fun deleteWorkDirectory() {
+		runCatching {
+			Files.walk(workDirectory).use { paths ->
+				paths.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } }
+			}
+		}
 	}
 
 	fun importFiles(files: List<File>) = importFiles(files, null)
@@ -1201,6 +1243,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		lightbox?.repaint()
 		dragLayer.repaint()
 		requestFrames(PageImageCache.FADE_MS.toInt() + 20)
+		// The render service drops requests for pages that are rendering. If the zoom changed meanwhile, this asks again.
+		scheduleThumbnailRequests()
 	}
 
 	private fun thumbnailFor(page: OrganizerPage): Pair<BufferedImage, Float>? {
@@ -1249,6 +1293,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				val loaded = results.mapNotNull { it.second.getOrNull() }
 				if (released) {
 					loaded.forEach { source -> runCatching { source.document?.close() } }
+					// The cleanup could not delete the working copies that were open, or that did not exist yet.
+					deleteWorkDirectory()
 					return
 				}
 				sources += loaded
@@ -1330,7 +1376,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			OrganizerDocument(newEntityId(), pages).also { document ->
 				documentNames[document.id] = checkNotNull(source.originalFile).nameWithoutExtension
 				if (source.kind == OrganizerSourceKind.PDF)
-					savedDocumentPages[document.id] = pages
+					savedDocuments[document.id] = pages to documentName(document.id)
 			}
 		}
 		applyEdit(documents.take(position) + newDocuments + documents.drop(position))
@@ -1386,7 +1432,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		return generateSequence(2) { it + 1 }.map { "${base}_$it" }.first { it.lowercase() !in usedNames }
 	}
 
-	private fun isUnsaved(document: OrganizerDocument) = savedDocumentPages[document.id] != document.pages
+	private fun isUnsaved(document: OrganizerDocument) = savedDocuments[document.id] != document.pages to documentName(document.id)
 
 	private fun pagesText(count: Int) = if (count == 1) "1 página" else "$count páginas"
 
@@ -1915,7 +1961,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				val results = runCatching { get() }.getOrElse { throwable -> jobs.map { Result.failure(throwable) } }
 				results.zip(jobs).forEach { (result, job) ->
 					if (result.isSuccess)
-						savedDocumentPages[job.documentId] = job.pages
+						savedDocuments[job.documentId] = job.pages to job.title
 				}
 				documents.forEach { document -> rowViews[document.id]?.update(document) }
 				val failures = results.mapNotNull { it.exceptionOrNull() }
@@ -1988,6 +2034,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 					exported.rotation = Math.floorMod(exported.rotation + page.rotation, 360)
 				}
 				copyFormFields(output, sourceDocuments.values)
+				copyOptionalContent(output, sourceDocuments.values)
 				detachFromSourcePages(output, outputPageOf)
 				output.save(temporary.toFile(), CompressParameters.DEFAULT_COMPRESSION)
 			}
@@ -2359,7 +2406,10 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				toolTipText = "Nombre del PDF al guardarlo"
 				dropTarget = null
 				text = documentName(documentId)
-				addTextChangeListener { documentNames[documentId] = text.trim() }
+				addTextChangeListener {
+					documentNames[documentId] = text.trim()
+					documents.firstOrNull { it.id == documentId }?.let(::updateSavedState)
+				}
 				addActionListener { strip.requestFocusInWindow() }
 			}
 			val header = JPanel(MigLayout("insets 10 10 10 6, gap 6 4, wrap 2", "[][grow, fill]", "[][][]10[]push")).apply {
@@ -2390,9 +2440,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			strip.setPages(document.pages)
 			if (!nameField.hasFocus() && nameField.text != documentName(documentId))
 				nameField.text = documentName(documentId)
-			val unsaved = isUnsaved(document)
-			pageCountLabel.text = pagesText(document.pages.size) + if (unsaved) "  ·  sin guardar" else ""
-			pageCountLabel.icon = if (unsaved) DotIcon(OrganizerColors.accent, 7) else null
+			updateSavedState(document)
 			val documentSources = document.pages.map { it.source }.filter { it.kind != OrganizerSourceKind.BLANK }.distinct()
 			if (documentSources != shownSources) {
 				shownSources = documentSources
@@ -2411,6 +2459,12 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				sourcesPanel.toolTipText = "<html>" + documentSources.joinToString("<br>") { "<font color='${it.color.toHex()}'>●</font> ${it.displayName.escapeHtml()}" }
 				sourcesPanel.revalidate()
 			}
+		}
+
+		private fun updateSavedState(document: OrganizerDocument) {
+			val unsaved = isUnsaved(document)
+			pageCountLabel.text = pagesText(document.pages.size) + if (unsaved) "  ·  sin guardar" else ""
+			pageCountLabel.icon = if (unsaved) DotIcon(OrganizerColors.accent, 7) else null
 		}
 
 		fun setDropHighlighted(value: Boolean) {
