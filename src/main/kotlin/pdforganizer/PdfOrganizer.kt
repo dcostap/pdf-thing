@@ -89,6 +89,8 @@ private const val SMALL_CACHE_BYTES = 160L * 1024 * 1024
 private const val LARGE_CACHE_ENTRIES = 6
 private const val RENDER_WORKERS = 3
 private const val IMAGE_PAGE_LONG_SIDE = 842f
+private const val DEFAULT_PHOTO_MARGIN_MM = 10f
+private const val MAX_PHOTO_MARGIN_MM = 100f
 private const val EMPTY_CARD = "empty"
 private const val LIST_CARD = "list"
 private val supportedExtensions = setOf("pdf", "png", "jpg", "jpeg")
@@ -189,8 +191,27 @@ private data class OrganizerPage(
 	val source: OrganizerSource,
 	val pageIndex: Int,
 	val rotation: Int = 0,
+	val photoMarginMm: Float = DEFAULT_PHOTO_MARGIN_MM,
 ) {
-	val size: PageSize get() = source.pageSizes[pageIndex]
+	val size: PageSize
+		get() {
+			val sourceSize = source.pageSizes[pageIndex]
+			if (source.kind != OrganizerSourceKind.IMAGE) return sourceSize
+			val paper = PageSize(PDRectangle.A4.width, PDRectangle.A4.height)
+			return if (sourceSize.width > sourceSize.height) paper.rotated(90) else paper
+		}
+
+	/** The same centered, uncropped photo bounds for the preview and the PDF, in page points. */
+	fun photoBounds(): Rectangle2D.Float {
+		require(photoMarginMm in 0f..MAX_PHOTO_MARGIN_MM)
+		val paper = size
+		val photo = source.pageSizes[pageIndex]
+		val margin = photoMarginMm * 72f / 25.4f
+		val scale = min((paper.width - 2 * margin) / photo.width, (paper.height - 2 * margin) / photo.height)
+		val width = photo.width * scale
+		val height = photo.height * scale
+		return Rectangle2D.Float((paper.width - width) / 2, (paper.height - height) / 2, width, height)
+	}
 }
 
 private data class OrganizerDocument(val id: Long, val pages: List<OrganizerPage>)
@@ -904,9 +925,17 @@ private fun paintPaper(
 					paper.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, imageAlpha.coerceIn(0f, 1f))
 				val clip = paper.clip
 				paper.clip(sheet)
+				val imageBounds = if (page.source.kind == OrganizerSourceKind.IMAGE) page.photoBounds() else Rectangle2D.Float(0f, 0f, size.width, size.height)
 				paper.drawImage(
 					image,
-					AffineTransform(width / image.width, 0f, 0f, height / image.height, -width / 2, -height / 2),
+					AffineTransform(
+						imageBounds.width * fit / image.width,
+						0f,
+						0f,
+						imageBounds.height * fit / image.height,
+						-width / 2 + imageBounds.x * fit,
+						-height / 2 + imageBounds.y * fit,
+					),
 					null,
 				)
 				paper.clip = clip
@@ -1105,6 +1134,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 	private val rotateRightButton = toolbarButton("svg/rotateRight.svg", "Girar la selección a la derecha (Ctrl+R)") { rotateSelection(90) }
 	private val duplicateButton = toolbarButton("svg/duplicate.svg", "Duplicar la selección (Ctrl+D)") { duplicateSelection() }
 	private val extractButton = toolbarButton("svg/newDocument.svg", "Mover la selección a un documento nuevo") { extractSelection() }
+	private val photoMarginButton = toolbarButton("svg/imageGutter.svg", "Margen de las fotos seleccionadas…", "Margen") { askPhotoMargin() }
 	private val deleteButton = toolbarButton("svg/trash.svg", "Eliminar la selección (Supr)") { deleteSelection() }
 	private val mergeAllButton = toolbarButton("svg/addList.svg", "Unir todos los documentos en uno", "Unir todos") { mergeAllDocuments() }
 	private val saveAllButton = JButtonBlue("Guardar todos", svgIcon("svg/download.svg", 16, Color.WHITE)).apply {
@@ -1216,6 +1246,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			add(duplicateButton)
 			add(extractButton)
 			add(deleteButton)
+			add(photoMarginButton)
 			add(JLabel(), "pushx, growx")
 			add(JLabel(svgIcon("svg/search.svg")), "gapright 2")
 			add(zoomSlider, "w 150!")
@@ -1335,6 +1366,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		duplicateButton.isEnabled = hasSelection
 		extractButton.isEnabled = hasSelection
 		deleteButton.isEnabled = hasSelection
+		photoMarginButton.isEnabled = orderedSelectedPages().any { it.source.kind == OrganizerSourceKind.IMAGE }
 		mergeAllButton.isEnabled = documents.size > 1
 		saveAllButton.isEnabled = documents.isNotEmpty()
 	}
@@ -1632,6 +1664,39 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			documents.map { document ->
 				document.copy(pages = document.pages.map { if (it.id in pageIds) it.copy(rotation = Math.floorMod(it.rotation + delta, 360)) else it })
 			}
+		)
+	}
+
+	private fun askPhotoMargin() {
+		val photos = orderedSelectedPages().filter { it.source.kind == OrganizerSourceKind.IMAGE }
+		if (photos.isEmpty()) return
+		val spinner = JSpinner(SpinnerNumberModel(photos.first().photoMarginMm.toDouble(), 0.0, MAX_PHOTO_MARGIN_MM.toDouble(), 1.0)).apply {
+			editor = JSpinner.NumberEditor(this, "0.#")
+		}
+		val panel = JPanel(MigLayout("insets 0, novisualpadding, gap 8", "[][90!]", "[]")).apply {
+			add(JLabel("Margen (mm):"))
+			add(spinner, "growx")
+		}
+		if (JOptionPane.showConfirmDialog(this, panel, "Margen de fotos", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return
+		try {
+			spinner.commitEdit()
+		} catch (_: java.text.ParseException) {
+			JOptionPane.showMessageDialog(this, "Introduce un margen entre 0 y 100 mm.", "Margen de fotos", JOptionPane.ERROR_MESSAGE)
+			return
+		}
+		setPhotoMargin(photos.mapTo(HashSet()) { it.id }, (spinner.value as Number).toFloat())
+	}
+
+	private fun setPhotoMargin(pageIds: Set<Long>, marginMm: Float) {
+		require(marginMm in 0f..MAX_PHOTO_MARGIN_MM)
+		applyEdit(
+			documents.map { document ->
+				document.copy(
+					pages = document.pages.map { page ->
+						if (page.id in pageIds && page.source.kind == OrganizerSourceKind.IMAGE) page.copy(photoMarginMm = marginMm) else page
+					},
+				)
+			},
 		)
 	}
 
@@ -2214,7 +2279,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 								val image = images.getOrPut(page.source) {
 									PDImageXObject.createFromFileByExtension(checkNotNull(page.source.workingCopy), output)
 								}
-								PDPageContentStream(output, pdfPage).use { content -> content.drawImage(image, 0f, 0f, size.width, size.height) }
+								val bounds = page.photoBounds()
+								PDPageContentStream(output, pdfPage).use { content -> content.drawImage(image, bounds.x, bounds.y, bounds.width, bounds.height) }
 							}
 						}
 						OrganizerSourceKind.BLANK -> PDPage(PDRectangle.A4).also(output::addPage)
@@ -3301,6 +3367,8 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				add(CustomMenuItem("Girar a la izquierda", svgIcon("svg/rotateLeft.svg")) { rotateSelection(-90) }.apply { accelerator = KeyStroke.getKeyStroke("ctrl shift R") })
 				add(CustomMenuItem("Girar a la derecha", svgIcon("svg/rotateRight.svg")) { rotateSelection(90) }.apply { accelerator = KeyStroke.getKeyStroke("ctrl R") })
 				add(CustomMenuItem("Girar 180°") { rotateSelection(180) })
+				if (orderedSelectedPages().any { it.source.kind == OrganizerSourceKind.IMAGE })
+					add(CustomMenuItem("Margen de fotos…", svgIcon("svg/imageGutter.svg")) { askPhotoMargin() })
 				addSeparator()
 				add(CustomMenuItem(if (count == 1) "Duplicar" else "Duplicar $count páginas", svgIcon("svg/duplicate.svg")) { duplicateSelection() }.apply { accelerator = KeyStroke.getKeyStroke("ctrl D") })
 				add(CustomMenuItem("Insertar página en blanco detrás", svgIcon("svg/blankPage.svg")) { insertBlankPageAfter(page.id) })
