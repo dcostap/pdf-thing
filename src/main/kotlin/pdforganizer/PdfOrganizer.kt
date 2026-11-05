@@ -22,8 +22,12 @@ import org.apache.pdfbox.pdmodel.PDPageContentStream
 import org.apache.pdfbox.pdmodel.common.PDRectangle
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject
+import org.apache.pdfbox.pdmodel.interactive.action.PDActionGoTo
 import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDDestination
 import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDNamedDestination
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageDestination
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm
 import org.apache.pdfbox.rendering.ImageType
 import org.apache.pdfbox.rendering.PDFRenderer
@@ -462,6 +466,49 @@ private fun copyDocumentJavaScript(output: PDDocument, sources: Collection<PDDoc
 		setItem(COSName.NAMES, COSArray().apply { scripts.forEach { (name, script) -> add(COSString(name)); add(script) } })
 	}
 	output.documentCatalog.cosObject.setItem(COSName.NAMES, COSDictionary().apply { setItem(COSName.JAVA_SCRIPT, tree) })
+}
+
+/**
+ * The bookmarks are in the catalog of the source. This copies the bookmarks that go to exported pages, and the bookmarks that contain them.
+ * The bookmarks of each source follow the ones of the source before it.
+ */
+private fun copyBookmarks(output: PDDocument, sources: Collection<PDDocument>, outputPageOf: Map<COSDictionary, PDPage>) {
+	val outline = PDDocumentOutline()
+	val visited = Collections.newSetFromMap(IdentityHashMap<COSDictionary, Boolean>())
+
+	// The destination on the output page, or null when the page is not exported.
+	fun outputDestinationOf(item: PDOutlineItem, source: PDDocument): PDDestination? {
+		val destination = runCatching { item.destination ?: (item.action as? PDActionGoTo)?.destination }.getOrNull()
+		val pageDestination = when (destination) {
+			is PDPageDestination -> destination
+			is PDNamedDestination -> runCatching { source.documentCatalog.findNamedDestinationPage(destination) }.getOrNull()
+			else -> null
+		} ?: return null
+		val page = (pageDestination.cosObject.getObject(0) as? COSDictionary)?.let(outputPageOf::get) ?: return null
+		return PDDestination.create(COSArray().apply { pageDestination.cosObject.forEach(::add); set(0, page) })
+	}
+
+	fun copy(item: PDOutlineItem, source: PDDocument): PDOutlineItem? {
+		if (!visited.add(item.cosObject)) return null
+		val children = item.children().mapNotNull { copy(it, source) }
+		val destination = outputDestinationOf(item, source)
+		if (destination == null && children.isEmpty()) return null
+		return PDOutlineItem().also { copied ->
+			copied.title = item.title
+			destination?.let { copied.destination = it }
+			// The color and the style.
+			for (key in listOf(COSName.C, COSName.F)) item.cosObject.getItem(key)?.let { copied.cosObject.setItem(key, it) }
+			children.forEach(copied::addLast)
+			if (item.isNodeOpen) copied.openNode()
+		}
+	}
+
+	for (source in sources)
+		source.documentCatalog.documentOutline?.children()?.forEach { item -> copy(item, source)?.let(outline::addLast) }
+	if (outline.hasChildren()) {
+		outline.openNode()
+		output.documentCatalog.documentOutline = outline
+	}
 }
 
 /**
@@ -2176,6 +2223,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				}
 				copyFormFields(output, sourceDocuments.values)
 				copyDocumentJavaScript(output, sourceDocuments.values)
+				copyBookmarks(output, sourceDocuments.values, outputPageOf)
 				copyOptionalContent(output, sourceDocuments.values)
 				detachFromSourcePages(output, outputPageOf)
 				output.save(temporary.toFile(), CompressParameters.DEFAULT_COMPRESSION)
