@@ -2694,6 +2694,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 
 		fun update(document: OrganizerDocument) {
 			strip.setPages(document.pages)
+			updateExpandButton()
 			if (!nameField.hasFocus() && nameField.text != documentName(documentId))
 				nameField.text = documentName(documentId)
 			updateSavedState(document)
@@ -3079,6 +3080,7 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 		// -------------------------------------------------------- State
 
 		fun setPages(newPages: List<OrganizerPage>) {
+			if (firstSync) expanded = newPages.any { it.source.kind == OrganizerSourceKind.PDF }
 			val animate = !firstSync
 			firstSync = false
 			pages = newPages
@@ -3501,8 +3503,9 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 			val numberWidth = metrics.stringWidth(number)
 			val centerX = cell.x + thumbWidth / 2f
 			val baseline = cell.y + thumbHeight + (LABEL_HEIGHT + metrics.ascent - metrics.descent) / 2f
+			val numberX = (centerX - numberWidth / 2f).roundToInt()
 			graphics.color = if (page.id in selection) OrganizerColors.accent else OrganizerColors.text
-			FlatUIUtils.drawString(this, graphics, number, (centerX - numberWidth / 2f).roundToInt(), baseline.roundToInt())
+			FlatUIUtils.drawString(this, graphics, number, numberX, baseline.roundToInt())
 			if (multipleSources && page.source.kind != OrganizerSourceKind.BLANK) {
 				graphics.color = page.source.color
 				graphics.fill(Ellipse2D.Float(centerX - numberWidth / 2f - 12f, baseline - metrics.ascent / 2f - 3f, 7f, 7f))
@@ -3512,7 +3515,10 @@ internal class PdfOrganizerWorkspace : JPanel(MigLayout("fill, insets 0, gap 0, 
 				graphics.font = font.deriveFont(10.5f)
 				graphics.color = OrganizerColors.secondaryText
 				val formatWidth = graphics.fontMetrics.stringWidth(format)
-				FlatUIUtils.drawString(this, graphics, format, (cell.x + thumbWidth - formatWidth - 4).roundToInt(), baseline.roundToInt())
+				val formatX = (cell.x + thumbWidth - formatWidth - 4).roundToInt()
+				// Custom paper sizes can be too wide and paint over the page number. The tooltip always has the full size.
+				if (formatX >= numberX + numberWidth + 8)
+					FlatUIUtils.drawString(this, graphics, format, formatX, baseline.roundToInt())
 			}
 		}
 
