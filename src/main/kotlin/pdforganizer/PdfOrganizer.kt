@@ -376,12 +376,38 @@ private fun copyFormFields(output: PDDocument, sources: Collection<PDDocument>) 
 
 /**
  * Field scripts find other fields by name, like getField("Qty"). When a field gets a new name, this changes the name in the scripts of its form,
- * so Total_2 still calculates from Qty_2. Names that a script builds while it runs can't be found.
+ * so Total_2 still calculates from Qty_2. Only getField() and the field list of AFSimple_Calculate() change, which is what Acrobat writes.
+ * Other strings stay, because a field name can also be a value, like "Yes". Names that a script builds while it runs can't be found.
  */
 private fun renameFieldsInScripts(fields: Collection<COSDictionary>, newNames: Map<String, String>) {
-	val alternatives = newNames.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
-	// A string with a renamed name, or with a name below it: "Qty", 'Qty' or "Qty.unidades".
-	val quotedName = Regex("""(["'])($alternatives)(\.[^"'\\]*)?\1""")
+	// "Qty" and the names below it, like "Qty.unidades".
+	fun renamed(name: String): String {
+		val root = name.substringBefore('.')
+		return newNames[root]?.let { it + name.substring(root.length) } ?: name
+	}
+
+	val quoted = Regex("""(["'])([^"'\\]*)\1""")
+	fun renameQuoted(text: String) = quoted.replace(text) { match -> match.groupValues[1] + renamed(match.groupValues[2]) + match.groupValues[1] }
+
+	// AFSimple_Calculate("SUM", new Array("Qty", "Price")), or with the fields in one string: AFSimple_Calculate("SUM", "Qty, Price").
+	fun renameList(list: String): String {
+		if (list.first() != '"' && list.first() != '\'') return renameQuoted(list)
+		val names = list.substring(1, list.length - 1).split(",").joinToString(",") { part ->
+			part.trim().takeIf { it.isNotEmpty() }?.let { part.replace(it, renamed(it)) } ?: part
+		}
+		return list.first() + names + list.last()
+	}
+
+	val getFieldCall = Regex("""(getField\s*\(\s*)(["'])([^"'\\]*)\2""")
+	val simpleCalculation = Regex("""(AFSimple_Calculate\s*\(\s*(["'])\w+\2\s*,\s*)(new\s+Array\s*\([^)]*\)|\[[^\]]*]|"[^"]*"|'[^']*')""")
+	fun renameReferences(script: String): String {
+		val withCalls = getFieldCall.replace(script) { match ->
+			val (call, quote, name) = match.destructured
+			call + quote + renamed(name) + quote
+		}
+		return simpleCalculation.replace(withCalls) { match -> match.groupValues[1] + renameList(match.groupValues[3]) }
+	}
+
 	val visited = Collections.newSetFromMap(IdentityHashMap<COSDictionary, Boolean>())
 
 	fun rewrite(action: COSBase?) {
@@ -396,10 +422,7 @@ private fun renameFieldsInScripts(fields: Collection<COSDictionary>, newNames: M
 						else -> null
 					}
 					if (script != null) {
-						val renamed = quotedName.replace(script) { match ->
-							val (quote, name, rest) = match.destructured
-							quote + newNames.getValue(name) + rest + quote
-						}
+						val renamed = renameReferences(script)
 						if (renamed != script) value.setItem(COSName.JS, COSString(renamed))
 					}
 				}
