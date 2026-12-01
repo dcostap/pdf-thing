@@ -1,6 +1,8 @@
-# Organizar PDFs
+# PDF thing
 
-A Windows app to split, merge and reorder PDF pages.
+Just a PDF common editing utility app.
+
+Split, merge and reorder PDF pages.
 
 - Drop PDFs or images in the window. Each file becomes a row of pages.
 - Drag pages between rows. Rotate, delete, duplicate and select many pages at once.
